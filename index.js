@@ -160,77 +160,197 @@ app.get('/api/categories', async (req, res) => {
 });
 
 const axios = require('axios');
+const { validateCustomizationPayload, buildGarmentPrompt } = require('./utils/promptBuilder');
 
-// AI Image Generation Endpoint
+// Sliding-window in-memory rate limiter for expensive AI generation requests
+const aiRateLimitStore = new Map();
+const AI_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const AI_MAX_REQUESTS_PER_WINDOW = 10;
+const AI_COOLDOWN_MS = 3000;
+
+function checkAiRateLimit(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.ip) || 'unknown';
+  const now = Date.now();
+
+  const existing = aiRateLimitStore.get(ip) || [];
+  const recent = existing.filter(ts => now - ts < AI_WINDOW_MS);
+
+  if (recent.length > 0 && now - recent[recent.length - 1] < AI_COOLDOWN_MS) {
+    return { allowed: false, retryAfterSec: Math.ceil((AI_COOLDOWN_MS - (now - recent[recent.length - 1])) / 1000), reason: 'Please wait a few seconds before generating another preview.' };
+  }
+
+  if (recent.length >= AI_MAX_REQUESTS_PER_WINDOW) {
+    const oldest = recent[0];
+    const retryAfterSec = Math.max(1, Math.ceil((AI_WINDOW_MS - (now - oldest)) / 1000));
+    return { allowed: false, retryAfterSec, reason: 'Generation limit reached. Please try again in a few minutes.' };
+  }
+
+  recent.push(now);
+  aiRateLimitStore.set(ip, recent);
+  return { allowed: true, remaining: AI_MAX_REQUESTS_PER_WINDOW - recent.length };
+}
+
+function detectImageMime(base64Str) {
+  const buf = Buffer.from(base64Str, 'base64');
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  return 'image/jpeg';
+}
+
+async function generateFluxImage(accountId, apiToken, prompt) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+  const response = await axios.post(
+    url,
+    { prompt, steps: 4 },
+    {
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    }
+  );
+
+  const data = response.data;
+  if (!data || !data.success || !data.result || !data.result.image) {
+    const cfErr = Array.isArray(data?.errors) && data.errors.length > 0
+      ? data.errors.map(e => e.message || JSON.stringify(e)).join('; ')
+      : 'Unexpected response from Cloudflare Workers AI.';
+    throw new Error(cfErr);
+  }
+
+  const base64Image = data.result.image;
+  const mime = detectImageMime(base64Image);
+  return `data:${mime};base64,${base64Image}`;
+}
+
+// AI Image Generation Endpoint (Cloudflare Workers AI - FLUX.1-schnell)
 app.post('/api/generate-shirt', async (req, res) => {
   try {
-    const { options } = req.body;
-    let prompt = `${options.shirtColorName || options.shirtColor} ${options.fitType} shirt, ${options.sleeveType}, ${options.collarType}, ${options.pocket}, minimal streetwear fashion, centered front-facing t-shirt mockup, realistic clothing product photography, studio lighting, clean white background, high detail`;
-    if (options.enableText && options.customText) {
-      prompt += `, with text "${options.customText}" printed on chest`;
+    const rate = checkAiRateLimit(req);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        code: 'RATE_LIMITED',
+        message: rate.reason
+      });
     }
 
-    const ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID;
-    const API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
+    const ACCOUNT_ID = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+    const API_TOKEN = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
 
-    // Check if Cloudflare credentials are placeholder/invalid
-    const isPlaceholder = !ACCOUNT_ID || !API_TOKEN || 
-                          ACCOUNT_ID.includes('aselak30') || 
-                          API_TOKEN === '12345678';
+    const isInvalidConfig = !ACCOUNT_ID || !API_TOKEN ||
+      ACCOUNT_ID.includes('aselak30') ||
+      API_TOKEN === '12345678';
 
-    if (isPlaceholder) {
-      console.log('[AI Customizer] Placeholder credentials detected. Serving pre-curated high-quality mockup...');
-      
-      // Look up curated clothing image depending on options selected
-      let imageUrl = 'https://images.unsplash.com/photo-1521572267360-ee0c2909d518?auto=format&fit=crop&q=80&w=800'; // Default White
-      
-      const color = (options.shirtColorName || '').toLowerCase();
-      const isLongSleeve = (options.sleeveType || '').toLowerCase().includes('long');
+    if (isInvalidConfig) {
+      return res.status(503).json({
+        success: false,
+        code: 'AI_CONFIG_MISSING',
+        message: 'AI image generation is not configured on the server. Please configure valid Cloudflare Workers AI credentials.'
+      });
+    }
 
-      if (color.includes('black')) {
-        imageUrl = isLongSleeve 
-          ? 'https://images.unsplash.com/photo-1618354691373-d851c5c3a990?auto=format&fit=crop&q=80&w=800' 
-          : 'https://images.unsplash.com/photo-1503342217505-b0a15ec3261c?auto=format&fit=crop&q=80&w=800';
-      } else if (color.includes('white')) {
-        imageUrl = isLongSleeve 
-          ? 'https://images.unsplash.com/photo-1583743814966-8936f5b7be1a?auto=format&fit=crop&q=80&w=800' 
-          : 'https://images.unsplash.com/photo-1521572267360-ee0c2909d518?auto=format&fit=crop&q=80&w=800';
-      } else if (color.includes('navy') || color.includes('blue')) {
-        imageUrl = 'https://images.unsplash.com/photo-1596755094514-f87e34085b2c?auto=format&fit=crop&q=80&w=800';
-      } else if (color.includes('burgundy') || color.includes('red')) {
-        imageUrl = 'https://images.unsplash.com/photo-1602810318383-e386cc2a3ccf?auto=format&fit=crop&q=80&w=800';
-      } else if (color.includes('olive') || color.includes('green')) {
-        imageUrl = 'https://images.unsplash.com/photo-1603252109303-2751441dd157?auto=format&fit=crop&q=80&w=800';
+    const { options, printConfig, includeBackView } = req.body || {};
+    const validation = validateCustomizationPayload(options, printConfig);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_ERROR',
+        message: validation.errors.join(' ')
+      });
+    }
+
+    const { options: sanitizedOptions, printConfig: sanitizedPrint } = validation.sanitized;
+
+    const wantsBackFromPrint = sanitizedPrint.hasLogo && (
+      sanitizedPrint.placements.includes('Back') ||
+      sanitizedPrint.placements.includes('Both Front and Back')
+    );
+    const shouldGenerateBack = Boolean(includeBackView) || wantsBackFromPrint;
+
+    const promptFront = buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'front');
+    const promptBack = shouldGenerateBack
+      ? buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'back')
+      : null;
+
+    let frontImage = null;
+    let backImage = null;
+    let backGenerationError = null;
+
+    if (shouldGenerateBack) {
+      const [frontResult, backResult] = await Promise.allSettled([
+        generateFluxImage(ACCOUNT_ID, API_TOKEN, promptFront),
+        generateFluxImage(ACCOUNT_ID, API_TOKEN, promptBack)
+      ]);
+
+      if (frontResult.status === 'fulfilled') {
+        frontImage = frontResult.value;
+      } else {
+        throw frontResult.reason;
       }
 
-      // Download the curated image and return it as buffer
-      const response = await axios.get(imageUrl, { responseType: 'arraybuffer' });
-      res.setHeader('Content-Type', 'image/jpeg');
-      return res.send(response.data);
+      if (backResult.status === 'fulfilled') {
+        backImage = backResult.value;
+      } else {
+        backGenerationError = backResult.reason?.message || 'Back view could not be generated.';
+      }
+    } else {
+      frontImage = await generateFluxImage(ACCOUNT_ID, API_TOKEN, promptFront);
     }
 
-    const response = await axios.post(
-      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/ai/run/@cf/stabilityai/stable-diffusion-xl-base-1.0`,
-      { prompt },
-      { headers: { 'Authorization': `Bearer ${API_TOKEN}` }, responseType: 'arraybuffer' }
-    );
-
-    res.setHeader('Content-Type', 'image/png');
-    res.send(response.data);
+    return res.status(200).json({
+      success: true,
+      frontImage,
+      backImage,
+      backGenerationError,
+      viewMode: backImage ? 'front-and-back' : 'front-only',
+      promptFront,
+      promptBack,
+      remainingRequests: rate.remaining
+    });
   } catch (err) {
-    const errMsg = err.response && err.response.data ? err.response.data.toString() : err.message;
+    const isTimeout = err.code === 'ECONNABORTED' || (err.message || '').toLowerCase().includes('timeout');
+    const status = isTimeout ? 504 : (err.response?.status === 401 || err.response?.status === 403 ? 502 : 500);
+    let errMsg = err.message || 'AI image generation failed.';
+
+    if (err.response && err.response.data) {
+      if (typeof err.response.data === 'object' && Array.isArray(err.response.data.errors) && err.response.data.errors.length > 0) {
+        errMsg = err.response.data.errors.map(e => e.message).join('; ');
+      } else if (Buffer.isBuffer(err.response.data)) {
+        errMsg = err.response.data.toString('utf8');
+      }
+    }
+
     console.error('AI Generation Error:', errMsg);
-    res.status(500).json({ success: false, message: `AI generation failed: ${errMsg}` });
+    return res.status(status).json({
+      success: false,
+      code: isTimeout ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
+      message: isTimeout
+        ? 'The AI image generation request timed out. Please try again.'
+        : `AI generation failed: ${errMsg}`
+    });
   }
 });
 
 // Custom Order (Internal save)
 app.post('/api/custom-order', async (req, res) => {
   try {
-    const { orderDetails, configuration, imageUrl, total } = req.body;
+    const { orderDetails, configuration, imageUrl, total } = req.body || {};
+    if (!orderDetails || !orderDetails.name || !orderDetails.email || !orderDetails.phone || !orderDetails.address) {
+      return res.status(400).json({ success: false, message: 'All fulfillment customer details are required.' });
+    }
+    // Avoid persisting oversized base64 images directly into the database text column
+    const safeImageRef = typeof imageUrl === 'string' && !imageUrl.startsWith('data:') && imageUrl.length <= 1000
+      ? imageUrl
+      : null;
+
     await pool.query(
       'INSERT INTO orders (customer, config, image_url, total) VALUES ($1, $2, $3, $4)',
-      [orderDetails, configuration, imageUrl, total || 5000]
+      [orderDetails, configuration || {}, safeImageRef, total || 5000]
     );
     res.status(200).json({ success: true, message: 'Order received' });
   } catch (err) {
