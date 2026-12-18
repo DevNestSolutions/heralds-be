@@ -20,6 +20,7 @@ const { Pool } = require('pg');
 const cloudinary = require('cloudinary');
 const multer = require('multer');
 const CloudinaryStorage = require('multer-storage-cloudinary');
+const { verifyAdminCredentials, issueAdminToken, requireAdmin } = require('./utils/adminAuth');
 
 // Cloudinary Config
 cloudinary.config({
@@ -27,14 +28,47 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
+if (cloudinary.v2) {
+  cloudinary.v2.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+}
 
-// Multer Storage for Cloudinary
+function normalizeCloudinaryUrl(url) {
+  if (typeof url !== 'string') return url;
+  return url.trim().replace(/^http:\/\/res\.cloudinary\.com\//i, 'https://res.cloudinary.com/');
+}
+
+// Multer Storage for Cloudinary (Products)
 const storage = CloudinaryStorage({
   cloudinary: cloudinary,
   folder: 'heralds_products',
   allowedFormats: ['jpg', 'png', 'jpeg', 'webp']
 });
-const upload = multer({ storage: storage });
+const upload = multer({
+  storage: storage,
+  limits: { fileSize: 5 * 1024 * 1024 }
+});
+
+// Multer Storage for Cloudinary (Print Designs - PNG/JPG/JPEG/WEBP, max 5MB, multi-upload supported)
+const printStorage = CloudinaryStorage({
+  cloudinary: cloudinary,
+  folder: 'heralds_prints',
+  allowedFormats: ['jpg', 'png', 'jpeg', 'webp']
+});
+const ALLOWED_PRINT_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+const printUpload = multer({
+  storage: printStorage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 10 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_PRINT_MIMES.has(file.mimetype)) {
+      return cb(new Error('Invalid file type. Only PNG, JPG, JPEG, and WEBP images are allowed.'));
+    }
+    return cb(null, true);
+  }
+});
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -93,6 +127,27 @@ const initDB = async () => {
       )
     `);
 
+    // Extend Orders Table safely for print tracking & dual views
+    await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS print_id INTEGER');
+    await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS print_name TEXT');
+    await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS print_image_url TEXT');
+    await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS back_image_url TEXT');
+    await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_source TEXT DEFAULT 'Custom Studio'");
+
+    // Create Print Designs Table
+    console.log('Ensuring Print Designs table...');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS print_designs (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        image_url TEXT NOT NULL,
+        is_active BOOLEAN DEFAULT true,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
     // Seed Categories if empty
     const catCheck = await pool.query('SELECT count(*) FROM categories');
     if (parseInt(catCheck.rows[0].count) === 0) {
@@ -127,10 +182,31 @@ const initDB = async () => {
     console.log('Database initialized successfully.');
   } catch (err) {
     console.error('Database Init ERROR:', err.message);
+    throw err;
   }
 };
 
-initDB();
+let dbReadyPromise = null;
+function ensureDbReady() {
+  if (!dbReadyPromise) {
+    dbReadyPromise = initDB().catch((err) => {
+      dbReadyPromise = null;
+      throw err;
+    });
+  }
+  return dbReadyPromise;
+}
+
+ensureDbReady().catch(() => {});
+
+app.use('/api', async (req, res, next) => {
+  try {
+    await ensureDbReady();
+    return next();
+  } catch (err) {
+    return res.status(503).json({ success: false, message: 'Database initialization failed: ' + err.message });
+  }
+});
 
 app.get('/api/products', async (req, res) => {
   try {
@@ -226,6 +302,59 @@ async function generateFluxImage(accountId, apiToken, prompt) {
   return `data:${mime};base64,${base64Image}`;
 }
 
+function formatPrintRow(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    imageUrl: normalizeCloudinaryUrl(row.image_url),
+    isActive: row.is_active !== false,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function formatOrderRow(row) {
+  return {
+    id: row.id,
+    customer: row.customer || {},
+    config: row.config || {},
+    imageUrl: normalizeCloudinaryUrl(row.image_url || ''),
+    backImageUrl: normalizeCloudinaryUrl(row.back_image_url || ''),
+    printId: row.print_id || null,
+    printName: row.print_name || '',
+    printImageUrl: normalizeCloudinaryUrl(row.print_image_url || ''),
+    orderSource: row.order_source || 'Custom Studio',
+    total: row.total,
+    status: row.status || 'Pending',
+    createdAt: row.created_at
+  };
+}
+
+async function uploadDataUriToCloudinary(dataUri, folder = 'heralds_custom_designs') {
+  const uploader = (cloudinary.v2 && cloudinary.v2.uploader) || cloudinary.uploader;
+  if (!uploader || typeof uploader.upload !== 'function') {
+    throw new Error('Cloudinary uploader is unavailable.');
+  }
+  const result = await uploader.upload(dataUri, {
+    folder,
+    resource_type: 'image'
+  });
+  return normalizeCloudinaryUrl(result.secure_url || result.url);
+}
+
+// Public: List active print designs for customers
+app.get('/api/prints', async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT * FROM print_designs WHERE is_active = true ORDER BY id DESC'
+    );
+    res.json(result.rows.map(formatPrintRow));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // AI Image Generation Endpoint (Cloudflare Workers AI - FLUX.1-schnell)
 app.post('/api/generate-shirt', async (req, res) => {
   try {
@@ -254,8 +383,26 @@ app.post('/api/generate-shirt', async (req, res) => {
       });
     }
 
-    const { options, printConfig, includeBackView } = req.body || {};
-    const validation = validateCustomizationPayload(options, printConfig);
+    const { options, printConfig, includeBackView, selectedPrintId, selectedPrint: bodySelectedPrint } = req.body || {};
+
+    // Look up active selected print from PostgreSQL if selectedPrintId is given
+    let resolvedPrint = bodySelectedPrint || null;
+    if (selectedPrintId) {
+      const printRes = await pool.query(
+        'SELECT * FROM print_designs WHERE id = $1 AND is_active = true',
+        [Number(selectedPrintId)]
+      );
+      if (printRes.rows.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_PRINT',
+          message: 'The selected print design is no longer active or does not exist.'
+        });
+      }
+      resolvedPrint = formatPrintRow(printRes.rows[0]);
+    }
+
+    const validation = validateCustomizationPayload(options, printConfig, resolvedPrint);
     if (!validation.valid) {
       return res.status(400).json({
         success: false,
@@ -264,17 +411,17 @@ app.post('/api/generate-shirt', async (req, res) => {
       });
     }
 
-    const { options: sanitizedOptions, printConfig: sanitizedPrint } = validation.sanitized;
+    const { options: sanitizedOptions, printConfig: sanitizedPrint, selectedPrint } = validation.sanitized;
 
-    const wantsBackFromPrint = sanitizedPrint.hasLogo && (
+    const wantsBackFromPrint = (sanitizedPrint.hasArtwork || sanitizedPrint.hasLogo || Boolean(selectedPrint)) && (
       sanitizedPrint.placements.includes('Back') ||
       sanitizedPrint.placements.includes('Both Front and Back')
     );
     const shouldGenerateBack = Boolean(includeBackView) || wantsBackFromPrint;
 
-    const promptFront = buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'front');
+    const promptFront = buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'front', selectedPrint);
     const promptBack = shouldGenerateBack
-      ? buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'back')
+      ? buildGarmentPrompt(sanitizedOptions, sanitizedPrint, 'back', selectedPrint)
       : null;
 
     let frontImage = null;
@@ -310,6 +457,7 @@ app.post('/api/generate-shirt', async (req, res) => {
       viewMode: backImage ? 'front-and-back' : 'front-only',
       promptFront,
       promptBack,
+      selectedPrint: resolvedPrint,
       remainingRequests: rate.remaining
     });
   } catch (err) {
@@ -336,32 +484,274 @@ app.post('/api/generate-shirt', async (req, res) => {
   }
 });
 
-// Custom Order (Internal save)
+// Persist Generated / Composited Design Image to Cloudinary (for WhatsApp & Order History)
+const PREVIEW_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/;
+const previewUploadRateStore = new Map();
+
+function checkPreviewUploadLimit(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.ip) || 'unknown';
+  const now = Date.now();
+  const recent = (previewUploadRateStore.get(ip) || []).filter(ts => now - ts < 10 * 60 * 1000);
+  if (recent.length >= 25) return false;
+  recent.push(now);
+  previewUploadRateStore.set(ip, recent);
+  return true;
+}
+
+app.post('/api/custom-designs/upload-preview', async (req, res) => {
+  try {
+    if (!checkPreviewUploadLimit(req)) {
+      return res.status(429).json({ success: false, message: 'Too many preview saves. Please wait a few minutes.' });
+    }
+    const { imageData } = req.body || {};
+    if (typeof imageData !== 'string') {
+      return res.status(400).json({ success: false, message: 'Missing imageData string.' });
+    }
+    const match = imageData.match(PREVIEW_DATA_URI_RE);
+    if (!match) {
+      return res.status(400).json({ success: false, message: 'Invalid image format. Expected PNG, JPEG, or WEBP data URI.' });
+    }
+    const estimatedBytes = Math.ceil((match[2].length * 3) / 4);
+    if (estimatedBytes > 6 * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: 'Generated image exceeds 6 MB upload limit.' });
+    }
+
+    const persistentUrl = await uploadDataUriToCloudinary(imageData, 'heralds_custom_designs');
+    return res.status(200).json({ success: true, url: persistentUrl });
+  } catch (err) {
+    console.error('Preview Upload Error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to store generated design preview.' });
+  }
+});
+
+// Custom Order (Extended for WhatsApp & Form Orders with Persistent Design URL & Print Tracking)
 app.post('/api/custom-order', async (req, res) => {
   try {
-    const { orderDetails, configuration, imageUrl, total } = req.body || {};
-    if (!orderDetails || !orderDetails.name || !orderDetails.email || !orderDetails.phone || !orderDetails.address) {
-      return res.status(400).json({ success: false, message: 'All fulfillment customer details are required.' });
+    const {
+      orderDetails,
+      configuration,
+      imageUrl,
+      backImageUrl,
+      printId,
+      printName,
+      printImageUrl,
+      orderSource,
+      total
+    } = req.body || {};
+
+    const source = orderSource === 'WhatsApp Custom Order' ? 'WhatsApp Custom Order' : 'Custom Studio';
+    const customerPayload = orderDetails && typeof orderDetails === 'object' ? orderDetails : {};
+
+    if (source !== 'WhatsApp Custom Order') {
+      if (!customerPayload.name || !customerPayload.email || !customerPayload.phone || !customerPayload.address) {
+        return res.status(400).json({ success: false, message: 'All fulfillment customer details are required.' });
+      }
     }
-    // Avoid persisting oversized base64 images directly into the database text column
-    const safeImageRef = typeof imageUrl === 'string' && !imageUrl.startsWith('data:') && imageUrl.length <= 1000
-      ? imageUrl
+
+    const safeFrontUrl = typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) && imageUrl.length <= 1000
+      ? normalizeCloudinaryUrl(imageUrl)
+      : null;
+    const safeBackUrl = typeof backImageUrl === 'string' && /^https?:\/\//i.test(backImageUrl) && backImageUrl.length <= 1000
+      ? normalizeCloudinaryUrl(backImageUrl)
+      : null;
+    const safePrintImg = typeof printImageUrl === 'string' && /^https?:\/\//i.test(printImageUrl) && printImageUrl.length <= 1000
+      ? normalizeCloudinaryUrl(printImageUrl)
       : null;
 
-    await pool.query(
-      'INSERT INTO orders (customer, config, image_url, total) VALUES ($1, $2, $3, $4)',
-      [orderDetails, configuration || {}, safeImageRef, total || 5000]
+    const inserted = await pool.query(
+      `INSERT INTO orders (customer, config, image_url, back_image_url, print_id, print_name, print_image_url, order_source, total)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING *`,
+      [
+        customerPayload,
+        configuration || {},
+        safeFrontUrl,
+        safeBackUrl,
+        printId ? Number(printId) : null,
+        printName ? String(printName).slice(0, 160) : null,
+        safePrintImg,
+        source,
+        total || 5000
+      ]
     );
-    res.status(200).json({ success: true, message: 'Order received' });
+
+    const savedOrder = formatOrderRow(inserted.rows[0]);
+    res.status(200).json({
+      success: true,
+      message: 'Order received',
+      orderId: savedOrder.id,
+      order: savedOrder
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// --- ADMIN API (PRODUCT & CATEGORY) ---
+// --- ADMIN AUTH & PROTECTED MANAGEMENT API ---
+
+app.post('/api/admin/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!verifyAdminCredentials(username, password)) {
+    return res.status(401).json({ success: false, message: 'Invalid Credentials' });
+  }
+  const { token, expiresInMs } = issueAdminToken(username);
+  return res.status(200).json({ success: true, token, expiresInMs });
+});
+
+// Admin: Print Designs Management
+app.get('/api/admin/prints', requireAdmin, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM print_designs ORDER BY id DESC');
+    res.json({ success: true, prints: result.rows.map(formatPrintRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/prints/upload', requireAdmin, (req, res) => {
+  printUpload.array('images', 10)(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ success: false, message: err.message || 'Print upload failed.' });
+    }
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (files.length === 0) {
+      return res.status(400).json({ success: false, message: 'Please select at least one PNG, JPG, JPEG, or WEBP file.' });
+    }
+    const uploaded = files.map(f => ({
+      originalName: f.originalname,
+      url: normalizeCloudinaryUrl(f.path || f.url || f.secure_url)
+    }));
+    return res.status(200).json({ success: true, files: uploaded });
+  });
+});
+
+app.post('/api/admin/prints', requireAdmin, async (req, res) => {
+  try {
+    const items = Array.isArray(req.body?.prints)
+      ? req.body.prints
+      : [req.body];
+
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, message: 'No print design data provided.' });
+    }
+
+    for (const item of items) {
+      const name = String(item?.name || '').trim().slice(0, 120);
+      const description = String(item?.description || '').trim().slice(0, 500);
+      const imageUrl = normalizeCloudinaryUrl(item?.imageUrl || '');
+      const isActive = item?.isActive !== false;
+
+      if (!name || !/^https?:\/\//i.test(imageUrl)) {
+        return res.status(400).json({ success: false, message: 'Each print design requires a valid name and uploaded image URL.' });
+      }
+
+      await pool.query(
+        'INSERT INTO print_designs (name, description, image_url, is_active) VALUES ($1, $2, $3, $4)',
+        [name, description, imageUrl, isActive]
+      );
+    }
+
+    const result = await pool.query('SELECT * FROM print_designs ORDER BY id DESC');
+    res.status(200).json({ success: true, prints: result.rows.map(formatPrintRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.put('/api/admin/prints/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid print ID.' });
+    }
+
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    const description = String(req.body?.description || '').trim().slice(0, 500);
+    const imageUrl = normalizeCloudinaryUrl(req.body?.imageUrl || '');
+    const isActive = req.body?.isActive !== false;
+
+    if (!name || !/^https?:\/\//i.test(imageUrl)) {
+      return res.status(400).json({ success: false, message: 'Print name and valid image URL are required.' });
+    }
+
+    await pool.query(
+      'UPDATE print_designs SET name=$1, description=$2, image_url=$3, is_active=$4, updated_at=CURRENT_TIMESTAMP WHERE id=$5',
+      [name, description, imageUrl, isActive, id]
+    );
+
+    const result = await pool.query('SELECT * FROM print_designs ORDER BY id DESC');
+    res.status(200).json({ success: true, prints: result.rows.map(formatPrintRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.patch('/api/admin/prints/:id/status', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid print ID.' });
+    }
+
+    const isActive = Boolean(req.body?.isActive);
+    await pool.query(
+      'UPDATE print_designs SET is_active=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2',
+      [isActive, id]
+    );
+
+    const result = await pool.query('SELECT * FROM print_designs ORDER BY id DESC');
+    res.status(200).json({ success: true, prints: result.rows.map(formatPrintRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/admin/prints/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid print ID.' });
+    }
+
+    await pool.query('DELETE FROM print_designs WHERE id = $1', [id]);
+    const result = await pool.query('SELECT * FROM print_designs ORDER BY id DESC');
+    res.status(200).json({ success: true, prints: result.rows.map(formatPrintRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin: Orders Management
+app.get('/api/admin/orders', requireAdmin, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM orders ORDER BY id DESC');
+    res.json({ success: true, orders: result.rows.map(formatOrderRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const VALID_ORDER_STATUSES = ['Pending', 'Confirmed', 'In Production', 'Shipped', 'Delivered', 'Cancelled'];
+
+app.patch('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const status = String(req.body?.status || '').trim();
+    if (!Number.isInteger(id) || !VALID_ORDER_STATUSES.includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid order ID or status.' });
+    }
+
+    await pool.query('UPDATE orders SET status=$1 WHERE id=$2', [status, id]);
+    const result = await pool.query('SELECT * FROM orders ORDER BY id DESC');
+    res.json({ success: true, orders: result.rows.map(formatOrderRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 // Categories
-app.post('/api/admin/categories', async (req, res) => {
+app.post('/api/admin/categories', requireAdmin, async (req, res) => {
   const { category, action } = req.body;
   try {
     if (action === 'add') {
@@ -377,7 +767,7 @@ app.post('/api/admin/categories', async (req, res) => {
 });
 
 // Products
-app.post('/api/admin/products', async (req, res) => {
+app.post('/api/admin/products', requireAdmin, async (req, res) => {
   const { action, product } = req.body;
   try {
     if (action === 'add') {
@@ -407,12 +797,10 @@ app.post('/api/admin/products', async (req, res) => {
 });
 
 // Upload Endpoint
-app.post('/api/admin/upload', upload.single('image'), (req, res) => {
+app.post('/api/admin/upload', requireAdmin, upload.single('image'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-    console.log('File Uploaded:', req.file);
-    // In some versions it is .url, in some it is .path
-    const imageUrl = req.file.path || req.file.url || req.file.secure_url;
+    const imageUrl = normalizeCloudinaryUrl(req.file.path || req.file.url || req.file.secure_url);
     res.json({ success: true, url: imageUrl });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

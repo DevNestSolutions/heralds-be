@@ -61,9 +61,9 @@ function describeColor(colorObj) {
 }
 
 /**
- * Validates and sanitizes incoming customization & print placement options.
+ * Validates and sanitizes incoming customization, print placement, and selected print metadata.
  */
-function validateCustomizationPayload(rawOptions = {}, rawPrint = {}) {
+function validateCustomizationPayload(rawOptions = {}, rawPrint = {}, rawSelectedPrint = null) {
   const errors = [];
 
   if (!rawOptions || typeof rawOptions !== 'object') {
@@ -106,8 +106,15 @@ function validateCustomizationPayload(rawOptions = {}, rawPrint = {}) {
 
   const customDescription = sanitizeText(rawOptions.customDescription || rawOptions.extraNotes || '', 600);
 
-  // Print configuration (metadata only — never send raw uploaded image bytes to FLUX)
-  const hasLogo = Boolean(rawPrint && rawPrint.hasLogo);
+  const selectedPrint = rawSelectedPrint && rawSelectedPrint.id
+    ? {
+        id: Number(rawSelectedPrint.id),
+        name: sanitizeText(rawSelectedPrint.name || '', 120),
+        description: sanitizeText(rawSelectedPrint.description || '', 200)
+      }
+    : null;
+
+  const hasArtwork = Boolean(rawPrint?.hasLogo) || Boolean(selectedPrint);
   const rawPlacements = Array.isArray(rawPrint?.placements) ? rawPrint.placements : [];
   const placements = rawPlacements.filter(p => PRINT_PLACEMENTS.includes(p));
   const printPosition = PRINT_POSITIONS.includes(rawPrint?.position) ? rawPrint.position : 'Left Chest';
@@ -115,7 +122,7 @@ function validateCustomizationPayload(rawOptions = {}, rawPrint = {}) {
 
   let widthCm = null;
   let heightCm = null;
-  if (printSize === 'Custom Dimensions' && hasLogo) {
+  if (printSize === 'Custom Dimensions' && hasArtwork) {
     widthCm = Number(rawPrint?.widthCm);
     heightCm = Number(rawPrint?.heightCm);
     if (!Number.isFinite(widthCm) || widthCm < 1 || widthCm > 80) {
@@ -159,23 +166,25 @@ function validateCustomizationPayload(rawOptions = {}, rawPrint = {}) {
         customDescription
       },
       printConfig: {
-        hasLogo,
-        placements,
+        hasLogo: Boolean(rawPrint?.hasLogo),
+        hasArtwork,
+        placements: placements.length > 0 ? placements : ['Front'],
         position: printPosition,
         size: printSize,
         widthCm,
         heightCm,
         instructions: printInstructions
-      }
+      },
+      selectedPrint
     }
   };
 }
 
 /**
  * Constructs a detailed English product-photography prompt for Cloudflare FLUX.1-schnell.
- * Supports separate 'front' and 'back' view generation.
+ * Supports separate 'front' and 'back' views and prepares realistic fabric surfaces for print compositing.
  */
-function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front') {
+function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front', selectedPrint = null) {
   const {
     garmentType,
     shirtStyle,
@@ -196,17 +205,17 @@ function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front') 
   const isBackView = view === 'back';
 
   const garmentNoun = isShirt
-    ? `men's ${shirtStyle.toLowerCase()} button-up dress shirt`
+    ? `men's ${shirtStyle.toLowerCase()} button-up shirt`
     : `men's ${shirtStyle.toLowerCase()} t-shirt`;
 
   const fabricDesc = fabric === 'Other' && customFabricNote
-    ? `${customFabricNote} fabric`
-    : `${fabric.toLowerCase()} fabric with realistic woven textile grain`;
+    ? `${customFabricNote} fabric with authentic woven texture and natural cloth drape`
+    : `${fabric.toLowerCase()} fabric with realistic woven textile grain, natural soft folds, and subtle garment creases`;
 
   const patternDesc = pattern === 'Plain'
     ? 'clean solid unpatterned finish'
     : pattern === 'Custom'
-      ? 'subtle bespoke designer motif'
+      ? 'subtle bespoke designer weave'
       : `${pattern.toLowerCase()} pattern`;
 
   const colorParts = [`primary body color ${describeColor(colors.main)}`];
@@ -261,8 +270,8 @@ function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front') 
   }
 
   const viewInstruction = isBackView
-    ? 'straight-on centered rear back view showing the back of the garment clearly, no buttons on the back'
-    : 'straight-on centered front-facing view showing all front collar, placket, pocket, and sleeve details clearly';
+    ? 'straight-on centered rear back view showing the back of the garment clearly with realistic fabric folds, no buttons on the back'
+    : 'straight-on centered front-facing view showing all front collar, placket, pocket, sleeve, and natural cloth fold details clearly';
 
   const parts = [
     `Professional e-commerce studio product photograph of a single ${garmentNoun}`,
@@ -277,11 +286,16 @@ function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front') 
     parts.push(`custom design specifications: ${customDescription}`);
   }
 
-  if (printConfig && printConfig.hasLogo) {
+  if (printConfig && (printConfig.hasArtwork || printConfig.hasLogo || selectedPrint)) {
     const wantsFront = printConfig.placements.includes('Front') || printConfig.placements.includes('Both Front and Back');
     const wantsBack = printConfig.placements.includes('Back') || printConfig.placements.includes('Both Front and Back');
     if ((!isBackView && wantsFront) || (isBackView && wantsBack)) {
-      parts.push(`leave the ${printConfig.position.toLowerCase()} area clean and smooth as an unobstructed print zone without adding random logos or text`);
+      const sizeNote = printConfig.size === 'Custom Dimensions' && printConfig.widthCm && printConfig.heightCm
+        ? `${printConfig.widthCm}cm by ${printConfig.heightCm}cm`
+        : printConfig.size.toLowerCase();
+      parts.push(
+        `prepare the ${printConfig.position.toLowerCase()} (${sizeNote} print zone) with natural fabric folds and lighting ready for seamless garment printing without generating random logos, graphics, or text on the fabric`
+      );
     }
   }
 
@@ -290,7 +304,7 @@ function buildGarmentPrompt(sanitizedOptions, printConfig = {}, view = 'front') 
     : 'ghost mannequin flat studio presentation with no human model, no hands,';
 
   parts.push(
-    `${modelGuard} crisp tailored seams, soft diffused studio lighting, clean neutral light grey seamless backdrop, high-resolution commercial fashion photography, no random text, no watermarks, no extra items`
+    `${modelGuard} crisp tailored seams, soft directional studio lighting casting natural depth in fabric folds, clean neutral light grey seamless backdrop, high-resolution commercial fashion photography, no random text, no watermarks, no extra items`
   );
 
   return parts.filter(Boolean).join(', ');
